@@ -30,7 +30,6 @@ namespace QuickSale
         private static bool merchantReworkPluginWarningLogged;
         private static bool merchantReworkApiWarningLogged;
         private static bool merchantReworkInvocationErrorLogged;
-        private static bool merchantReworkPriceLogged;
         private static float nextMerchantReworkLookup;
         private Harmony harmony;
         private PlayMakerFSM grabFsm;
@@ -172,6 +171,7 @@ namespace QuickSale
 
                 nextMerchantReworkLookup = Time.unscaledTime + 2f;
                 BaseUnityPlugin pluginInstance = FindMerchantReworkPlugin();
+                // Unity considers destroyed plugin components null while their managed state remains available.
                 if (ReferenceEquals(pluginInstance, null))
                 {
                     if (!merchantReworkPluginWarningLogged)
@@ -179,8 +179,7 @@ namespace QuickSale
                         merchantReworkPluginWarningLogged = true;
                         log.LogWarning(
                             "Merchant Rework pricing is enabled, but no loaded plugin exposing Merchant Rework's " +
-                            "RowNameFor method was found; QuickSale will use SellValue instead. Loaded plugins: " +
-                            DescribeLoadedPluginInstances());
+                            "RowNameFor method was found; QuickSale will use SellValue instead.");
                     }
 
                     return false;
@@ -206,9 +205,6 @@ namespace QuickSale
                 }
 
                 merchantReworkInstance = pluginInstance;
-                log.LogInfo(
-                    "QuickSale is using Merchant Rework merchant prices from " +
-                    pluginInstance.GetType().FullName + ".");
             }
 
             if (ReferenceEquals(merchantReworkInstance, null))
@@ -225,14 +221,6 @@ namespace QuickSale
                         continue;
 
                     payout = merchantPrice;
-                    if (!merchantReworkPriceLogged)
-                    {
-                        merchantReworkPriceLogged = true;
-                        log.LogInfo(
-                            "Merchant Rework price found for " + candidate.name +
-                            " (" + rowName + "): " + merchantPrice + " Nuts.");
-                    }
-
                     return true;
                 }
                 catch (TargetInvocationException exception)
@@ -266,96 +254,11 @@ namespace QuickSale
 
         private static BaseUnityPlugin FindMerchantReworkPlugin()
         {
-            #pragma warning disable CS0618
-            BaseUnityPlugin loadedPlugin = Chainloader.Plugins.FirstOrDefault(
-                IsMerchantReworkPlugin);
-            #pragma warning restore CS0618
-            if (loadedPlugin != null)
-                return loadedPlugin;
-
             PluginInfo pluginInfo;
-            if (Chainloader.PluginInfos.TryGetValue(MerchantReworkGuid, out pluginInfo) && pluginInfo != null)
-            {
-                BaseUnityPlugin pluginInstance = pluginInfo.Instance;
-                // Unity's null operator hides destroyed components whose managed fields are still usable.
-                if (!ReferenceEquals(pluginInstance, null) && IsMerchantReworkPlugin(pluginInstance))
-                    return pluginInstance;
-            }
-
-            BaseUnityPlugin runnerOwner = FindMerchantReworkRunnerOwner();
-            if (!ReferenceEquals(runnerOwner, null))
-                return runnerOwner;
-
-            return Resources.FindObjectsOfTypeAll<BaseUnityPlugin>()
-                .FirstOrDefault(IsMerchantReworkPlugin);
-        }
-
-        private static BaseUnityPlugin FindMerchantReworkRunnerOwner()
-        {
-            Type pluginType = AppDomain.CurrentDomain.GetAssemblies()
-                .Select(assembly => assembly.GetType("MerchantRework.Plugin", false))
-                .FirstOrDefault(type => type != null);
-            if (pluginType == null)
-                return null;
-
-            Type runnerType = pluginType.GetNestedType("Runner", BindingFlags.Public | BindingFlags.NonPublic);
-            FieldInfo ownerField = runnerType == null
-                ? null
-                : runnerType.GetField("Owner", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            if (runnerType == null || ownerField == null)
-                return null;
-
-            UnityEngine.Object[] runners = Resources.FindObjectsOfTypeAll(runnerType);
-            foreach (UnityEngine.Object runner in runners)
-            {
-                if (ReferenceEquals(runner, null))
-                    continue;
-
-                BaseUnityPlugin owner = ownerField.GetValue(runner) as BaseUnityPlugin;
-                if (!ReferenceEquals(owner, null) && IsMerchantReworkPlugin(owner))
-                    return owner;
-            }
-
-            return null;
-        }
-
-        private static bool IsMerchantReworkPlugin(BaseUnityPlugin plugin)
-        {
-            if (ReferenceEquals(plugin, null))
-                return false;
-
-            Type pluginType = plugin.GetType();
-            if (pluginType.FullName == "MerchantRework.Plugin")
-                return true;
-
-            MethodInfo rowNameMethod = pluginType.GetMethod(
-                "RowNameFor",
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-                null,
-                new[] { typeof(GameObject), typeof(int).MakeByRefType() },
-                null);
-            if (rowNameMethod != null)
-                return true;
-
-            return plugin.Info != null &&
-                   plugin.Info.Metadata != null &&
-                   plugin.Info.Metadata.GUID == MerchantReworkGuid;
-        }
-
-        private static string DescribeLoadedPluginInstances()
-        {
-            #pragma warning disable CS0618
-            return string.Join(
-                ", ",
-                Chainloader.Plugins.Select(
-                    plugin => plugin == null
-                        ? "<null>"
-                        : plugin.GetType().FullName + " [" +
-                          (plugin.Info == null || plugin.Info.Metadata == null
-                              ? "<no GUID>"
-                              : plugin.Info.Metadata.GUID) + "]")
-                    .ToArray());
-            #pragma warning restore CS0618
+            return Chainloader.PluginInfos.TryGetValue(MerchantReworkGuid, out pluginInfo) &&
+                   pluginInfo != null
+                ? pluginInfo.Instance
+                : null;
         }
 
         private static IEnumerable<GameObject> GetMerchantPriceCandidates(GameObject item)
