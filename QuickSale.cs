@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using BepInEx;
-using BepInEx.Bootstrap;
 using BepInEx.Configuration;
 using BepInEx.Logging;
 using HarmonyLib;
@@ -19,23 +18,20 @@ namespace QuickSale
     public sealed class QuickSalePlugin : BaseUnityPlugin
     {
         private const string PromptObjectName = "QuickSalePrompt";
-        private const string MerchantReworkGuid = "local.merchantrework";
 
         private ConfigEntry<KeyCode> sellKey;
+        private ConfigEntry<KeyCode> shopKey;
+        private ConfigEntry<string> nutsBalanceVariable;
         private static ManualLogSource log;
         private static ConfigEntry<bool> useMerchantReworkPrices;
         private static ConfigEntry<float> fallbackSellMultiplier;
-        private static MethodInfo merchantReworkRowNameMethod;
-        private static object merchantReworkInstance;
-        private static bool merchantReworkPluginWarningLogged;
-        private static bool merchantReworkApiWarningLogged;
-        private static bool merchantReworkInvocationErrorLogged;
-        private static float nextMerchantReworkLookup;
+        private static ConfigEntry<float> nativeBuyValueMultiplier;
         private Harmony harmony;
         private PlayMakerFSM grabFsm;
         private GameObject currencyPrefab;
         private Graphic prompt;
         private Graphic promptReference;
+        private QuickSaleShop shop;
         private bool missingCurrencyLogged;
         private bool craftingPatchAttempted;
         private float nextPlayerLookup;
@@ -46,12 +42,18 @@ namespace QuickSale
         {
             log = Logger;
             sellKey = Config.Bind("General", "SellKey", KeyCode.C, "Key used to sell the held item.");
+            shopKey = Config.Bind("General", "ShopKey", KeyCode.I, "Key used to open the QuickSale shop.");
+            nutsBalanceVariable = Config.Bind(
+                "General",
+                "NutsBalanceVariable",
+                "Money",
+                "PlayMaker global integer holding the player's Nuts (Money in the base game).");
             Config.Bind("General", "Apocasetter", true, "Show QuickSale in the Apocasetter Mods menu.");
             useMerchantReworkPrices = Config.Bind(
                 "Pricing",
                 "UseMerchantReworkPrices",
                 true,
-                "Use Merchant Rework's current merchant price when that plugin is installed.");
+                "Use Merchant Rework's price when selling held items, if that plugin is installed.");
             fallbackSellMultiplier = Config.Bind(
                 "Pricing",
                 "FallbackSellMultiplier",
@@ -59,17 +61,32 @@ namespace QuickSale
                 new ConfigDescription(
                     "Multiplier used for SellValue when Merchant Rework does not provide a price.",
                     new AcceptableValueRange<float>(0f, 2f)));
+            nativeBuyValueMultiplier = Config.Bind(
+                "Pricing",
+                "NativeBuyValueMultiplier",
+                1.8f,
+                new ConfigDescription(
+                    "Fixed multiplier used for native ammo BuyValue instead of the game's random multiplier.",
+                    new AcceptableValueRange<float>(0.1f, 5f)));
+            QuickSaleApi.Initialize(Logger, useMerchantReworkPrices, nativeBuyValueMultiplier);
             harmony = new Harmony("local.quicksale");
             TryPatchCraftingPlugin();
             GameObject runnerObject = new GameObject("QuickSale.Runner");
             runnerObject.hideFlags = HideFlags.HideAndDontSave;
             DontDestroyOnLoad(runnerObject);
             runnerObject.AddComponent<QuickSaleRunner>().Initialize(this);
-            log.LogInfo("QuickSale loaded. Hold a sellable item and press " + sellKey.Value + " to sell it.");
+            shop = runnerObject.AddComponent<QuickSaleShop>();
+            shop.Initialize(shopKey, nutsBalanceVariable, Logger);
+            log.LogInfo(
+                "QuickSale loaded. Press " + shopKey.Value + " to open the shop; hold a sellable item and press " +
+                sellKey.Value + " to sell it.");
         }
 
         internal void Tick()
         {
+            if (shop != null && shop.IsOpen)
+                return;
+
             if (!craftingPatchAttempted && Time.unscaledTime >= nextCraftingPatchLookup)
             {
                 nextCraftingPatchLookup = Time.unscaledTime + 2f;
@@ -105,7 +122,7 @@ namespace QuickSale
             {
                 nextPlayerLookup = Time.unscaledTime + 0.5f;
                 GameObject playerCamera = GameObject.Find("PlayerCamera");
-                grabFsm = FindFsm(playerCamera, "GrabItem");
+                grabFsm = QuickSaleApi.FindFsm(playerCamera, "GrabItem");
             }
 
             if (grabFsm == null || !IsHoldingState(grabFsm.ActiveStateName))
@@ -126,167 +143,7 @@ namespace QuickSale
 
         private static bool TryGetPayout(GameObject item, out int payout)
         {
-            payout = 0;
-            if (item == null)
-                return false;
-
-            if (TryGetMerchantReworkPayout(item, out payout))
-                return true;
-
-            PlayMakerFSM[] fsms = item.GetComponentsInChildren<PlayMakerFSM>(true);
-            foreach (PlayMakerFSM fsm in fsms)
-            {
-                if (fsm == null)
-                    continue;
-
-                FsmInt sellValue = fsm.FsmVariables.FindFsmInt("SellValue");
-                if (TrySetPayout(sellValue, out payout))
-                    return true;
-            }
-
-            fsms = item.GetComponentsInParent<PlayMakerFSM>(true);
-            foreach (PlayMakerFSM fsm in fsms)
-            {
-                if (fsm == null)
-                    continue;
-
-                FsmInt sellValue = fsm.FsmVariables.FindFsmInt("SellValue");
-                if (TrySetPayout(sellValue, out payout))
-                    return true;
-            }
-
-            return false;
-        }
-
-        private static bool TryGetMerchantReworkPayout(GameObject item, out int payout)
-        {
-            payout = 0;
-            if (useMerchantReworkPrices == null || !useMerchantReworkPrices.Value)
-                return false;
-
-            if (merchantReworkRowNameMethod == null)
-            {
-                if (Time.unscaledTime < nextMerchantReworkLookup)
-                    return false;
-
-                nextMerchantReworkLookup = Time.unscaledTime + 2f;
-                BaseUnityPlugin pluginInstance = FindMerchantReworkPlugin();
-                // Unity considers destroyed plugin components null while their managed state remains available.
-                if (ReferenceEquals(pluginInstance, null))
-                {
-                    if (!merchantReworkPluginWarningLogged)
-                    {
-                        merchantReworkPluginWarningLogged = true;
-                        log.LogWarning(
-                            "Merchant Rework pricing is enabled, but no loaded plugin exposing Merchant Rework's " +
-                            "RowNameFor method was found; QuickSale will use SellValue instead.");
-                    }
-
-                    return false;
-                }
-
-                merchantReworkRowNameMethod = pluginInstance.GetType().GetMethod(
-                    "RowNameFor",
-                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-                    null,
-                    new[] { typeof(GameObject), typeof(int).MakeByRefType() },
-                    null);
-                if (merchantReworkRowNameMethod == null)
-                {
-                    if (!merchantReworkApiWarningLogged)
-                    {
-                        merchantReworkApiWarningLogged = true;
-                        log.LogWarning(
-                            "Merchant Rework is loaded but its RowNameFor price method was not found; " +
-                            "QuickSale will use SellValue instead.");
-                    }
-
-                    return false;
-                }
-
-                merchantReworkInstance = pluginInstance;
-            }
-
-            if (ReferenceEquals(merchantReworkInstance, null))
-                return false;
-
-            foreach (GameObject candidate in GetMerchantPriceCandidates(item))
-            {
-                object[] arguments = { candidate, 0 };
-                try
-                {
-                    string rowName = merchantReworkRowNameMethod.Invoke(merchantReworkInstance, arguments) as string;
-                    int merchantPrice = (int)arguments[1];
-                    if (string.IsNullOrEmpty(rowName) || merchantPrice <= 0)
-                        continue;
-
-                    payout = merchantPrice;
-                    return true;
-                }
-                catch (TargetInvocationException exception)
-                {
-                    if (!merchantReworkInvocationErrorLogged)
-                    {
-                        merchantReworkInvocationErrorLogged = true;
-                        log.LogError(
-                            "Merchant Rework price lookup failed; QuickSale will use SellValue instead. " +
-                            (exception.InnerException ?? exception));
-                    }
-
-                    return false;
-                }
-                catch (ArgumentException exception)
-                {
-                    if (!merchantReworkInvocationErrorLogged)
-                    {
-                        merchantReworkInvocationErrorLogged = true;
-                        log.LogError(
-                            "Merchant Rework price lookup has an incompatible method signature; " +
-                            "QuickSale will use SellValue instead. " + exception);
-                    }
-
-                    return false;
-                }
-            }
-
-            return false;
-        }
-
-        private static BaseUnityPlugin FindMerchantReworkPlugin()
-        {
-            PluginInfo pluginInfo;
-            return Chainloader.PluginInfos.TryGetValue(MerchantReworkGuid, out pluginInfo) &&
-                   pluginInfo != null
-                ? pluginInfo.Instance
-                : null;
-        }
-
-        private static IEnumerable<GameObject> GetMerchantPriceCandidates(GameObject item)
-        {
-            HashSet<GameObject> seen = new HashSet<GameObject>();
-            foreach (Transform transform in item.GetComponentsInParent<Transform>(true))
-            {
-                if (seen.Add(transform.gameObject))
-                    yield return transform.gameObject;
-            }
-
-            foreach (Transform transform in item.GetComponentsInChildren<Transform>(true))
-            {
-                if (seen.Add(transform.gameObject))
-                    yield return transform.gameObject;
-            }
-        }
-
-        private static bool TrySetPayout(FsmInt sellValue, out int payout)
-        {
-            payout = 0;
-            if (sellValue == null ||
-                sellValue.Value <= 0 ||
-                fallbackSellMultiplier.Value <= 0f)
-                return false;
-
-            payout = Mathf.Max(1, Mathf.RoundToInt(sellValue.Value * fallbackSellMultiplier.Value));
-            return true;
+            return QuickSaleApi.TryGetPayout(item, fallbackSellMultiplier.Value, out payout);
         }
 
         private void SellHeldItem(GameObject heldItem, int payout)
@@ -320,7 +177,7 @@ namespace QuickSale
             FsmGameObject itemVariable = currentGrabFsm == null
                 ? null
                 : currentGrabFsm.FsmVariables.FindFsmGameObject("Item");
-            string itemLabel = GetItemLabel(heldItem);
+            string itemLabel = QuickSaleApi.GetItemLabel(heldItem);
 
             if (currentGrabFsm != null)
             {
@@ -350,7 +207,7 @@ namespace QuickSale
 
             if (TrySetStackAmount(stackedDrop, amount))
             {
-                ApplyDropPhysics(stackedDrop, forward);
+                QuickSaleApi.ApplyDropPhysics(stackedDrop, forward);
                 return new[] { stackedDrop };
             }
 
@@ -364,7 +221,7 @@ namespace QuickSale
                 Vector3 scatter = new Vector3((i % 5 - 2) * 0.08f, (i % 3) * 0.04f, (i / 5) * 0.08f);
                 drops[i] = Instantiate(prefab, position + scatter, Quaternion.identity);
                 drops[i].SetActive(true);
-                ApplyDropPhysics(drops[i], forward);
+                QuickSaleApi.ApplyDropPhysics(drops[i], forward);
             }
 
             return drops;
@@ -388,18 +245,6 @@ namespace QuickSale
             }
 
             return false;
-        }
-
-        private static void ApplyDropPhysics(GameObject drop, Vector3 forward)
-        {
-            drop.transform.SetParent(null, true);
-            Rigidbody[] bodies = drop.GetComponentsInChildren<Rigidbody>(true);
-            foreach (Rigidbody body in bodies)
-            {
-                body.isKinematic = false;
-                body.useGravity = true;
-                body.velocity = forward * 1.5f + Vector3.up * 0.8f;
-            }
         }
 
         private GameObject FindCurrencyPrefab()
@@ -430,7 +275,7 @@ namespace QuickSale
                 candidates.Add(
                     candidate.name + " (root=" + prefabRoot.name +
                     ", scenePrefab=" + !prefabRoot.scene.IsValid() +
-                    ", ID FSM=" + (FindFsm(prefabRoot, "ID") != null) + ")");
+                    ", ID FSM=" + (QuickSaleApi.FindFsm(prefabRoot, "ID") != null) + ")");
                 if (prefabRoot.scene.IsValid())
                 {
                     continue;
@@ -644,41 +489,6 @@ namespace QuickSale
             return !craftPressed || !TryGetPayout(heldObject, out ignoredPayout);
         }
 
-        private static string GetItemLabel(GameObject item)
-        {
-            if (item == null)
-                return "item";
-
-            PlayMakerFSM itemNameFsm = FindFsm(item, "ItemName");
-            FsmString itemName = itemNameFsm == null
-                ? null
-                : itemNameFsm.FsmVariables.FindFsmString("ItemName");
-            return itemName == null || string.IsNullOrEmpty(itemName.Value)
-                ? item.name
-                : itemName.Value;
-        }
-
-        private static PlayMakerFSM FindFsm(GameObject owner, string fsmName)
-        {
-            if (owner == null)
-                return null;
-
-            PlayMakerFSM[] fsms = owner.GetComponentsInChildren<PlayMakerFSM>(true);
-            foreach (PlayMakerFSM fsm in fsms)
-            {
-                if (fsm != null && fsm.FsmName == fsmName)
-                    return fsm;
-            }
-
-            fsms = owner.GetComponentsInParent<PlayMakerFSM>(true);
-            foreach (PlayMakerFSM fsm in fsms)
-            {
-                if (fsm != null && fsm.FsmName == fsmName)
-                    return fsm;
-            }
-
-            return null;
-        }
     }
 
     public sealed class QuickSaleRunner : MonoBehaviour
