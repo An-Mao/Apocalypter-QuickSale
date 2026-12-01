@@ -32,7 +32,7 @@ QuickSale 是一款适用于 **Apocalypter** 的 BepInEx 插件，让你按下�
 
 ## 配置
 
-编辑 `Apocalypter\BepInEx\config\local.quicksale.cfg`；如果游戏内提供配置菜单，也可以在那里修改。
+编辑 `Apocalypter\BepInEx\config\dev.anye.apocalypter.quick_sale.cfg`；如果游戏内提供配置菜单，也可以在那里修改。
 
 | 分组 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- | --- |

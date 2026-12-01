@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using BepInEx;
@@ -14,9 +15,11 @@ using UnityEngine.UI;
 
 namespace QuickSale
 {
-    [BepInPlugin("local.quicksale", "QuickSale", "1.0.0")]
+    [BepInPlugin(PluginGuid, "QuickSale", "1.0.0")]
     public sealed class QuickSalePlugin : BaseUnityPlugin
     {
+        private const string PluginGuid = "dev.anye.apocalypter.quick_sale";
+        private const string LegacyPluginGuid = "local.quicksale";
         private const string PromptObjectName = "QuickSalePrompt";
 
         private ConfigEntry<KeyCode> sellKey;
@@ -40,6 +43,7 @@ namespace QuickSale
 
         private void Awake()
         {
+            MigrateLegacyConfig();
             log = Logger;
             sellKey = Config.Bind("General", "SellKey", KeyCode.C, "Key used to sell the held item.");
             shopKey = Config.Bind("General", "ShopKey", KeyCode.I, "Key used to open the QuickSale shop.");
@@ -69,7 +73,7 @@ namespace QuickSale
                     "Fixed multiplier used for native ammo BuyValue instead of the game's random multiplier.",
                     new AcceptableValueRange<float>(0.1f, 5f)));
             QuickSaleApi.Initialize(Logger, useMerchantReworkPrices, nativeBuyValueMultiplier);
-            harmony = new Harmony("local.quicksale");
+            harmony = new Harmony(PluginGuid);
             TryPatchCraftingPlugin();
             GameObject runnerObject = new GameObject("QuickSale.Runner");
             runnerObject.hideFlags = HideFlags.HideAndDontSave;
@@ -80,6 +84,29 @@ namespace QuickSale
             log.LogInfo(
                 "QuickSale loaded. Press " + shopKey.Value + " to open the shop; hold a sellable item and press " +
                 sellKey.Value + " to sell it.");
+        }
+
+        private void MigrateLegacyConfig()
+        {
+            string legacyConfigPath = Path.Combine(Paths.ConfigPath, LegacyPluginGuid + ".cfg");
+            string currentConfigPath = Config.ConfigFilePath;
+            if (File.Exists(currentConfigPath) || !File.Exists(legacyConfigPath))
+                return;
+
+            try
+            {
+                File.Copy(legacyConfigPath, currentConfigPath);
+                Config.Reload();
+                Logger.LogInfo("Migrated settings from " + LegacyPluginGuid + ".cfg.");
+            }
+            catch (IOException exception)
+            {
+                Logger.LogError("Could not migrate the legacy QuickSale config: " + exception);
+            }
+            catch (UnauthorizedAccessException exception)
+            {
+                Logger.LogError("Could not migrate the legacy QuickSale config: " + exception);
+            }
         }
 
         internal void Tick()

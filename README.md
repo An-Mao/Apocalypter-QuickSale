@@ -32,7 +32,7 @@ QuickSale is a BepInEx plugin for **Apocalypter** that lets you sell a held item
 
 ## Configuration
 
-Edit `Apocalypter\BepInEx\config\local.quicksale.cfg` or use the game’s mod configuration menu if available.
+Edit `Apocalypter\BepInEx\config\dev.anye.apocalypter.quick_sale.cfg` or use the game’s mod configuration menu if available.
 
 | Section | Setting | Default | Description |
 | --- | --- | --- | --- |

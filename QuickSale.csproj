@@ -67,6 +67,8 @@
     <MakeDir Directories="$(GameDir)\BepInEx\plugins\QuickSale" />
     <Copy SourceFiles="$(TargetPath)"
           DestinationFiles="$(GameDir)\BepInEx\plugins\QuickSale\QuickSale.dll" />
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\icon.png"
+          DestinationFolder="$(GameDir)\BepInEx\plugins\QuickSale" />
   </Target>
 
 </Project>
